@@ -15,10 +15,12 @@ Future<ThemeController> _pump(
   Map<String, Object> prefs = const {},
   double textScale = 1,
   SoundController? sounds,
+  bool withSettings = false,
 }) async {
   SharedPreferences.setMockInitialValues(prefs);
-  final controller = ThemeController(settings: await AppSettings.load());
-  final app = MaterialApp(
+  final settings = await AppSettings.load();
+  final controller = ThemeController(settings: settings);
+  Widget app = MaterialApp(
     builder: (context, child) => MediaQuery(
       data: MediaQuery.of(
         context,
@@ -27,6 +29,7 @@ Future<ThemeController> _pump(
     ),
     home: Scaffold(appBar: AppBar(actions: const [ThemeModeButton()])),
   );
+  if (withSettings) app = Provider.value(value: settings, child: app);
   await tester.pumpWidget(
     ChangeNotifierProvider.value(
       value: controller,
@@ -120,4 +123,28 @@ void main() {
     await _pump(tester);
     expect(find.text('كل الأصوات'), findsNothing);
   });
+
+  for (final (name, key, first, saved) in [
+    ('auto-move', 'auto-move-switch', true, (AppSettings s) => s.autoMove),
+    (
+      'recording',
+      'record-matches-switch',
+      false,
+      (AppSettings s) => s.recordMatches,
+    ),
+  ]) {
+    testWidgets('the $name switch is ${first ? 'on' : 'off'} at first and is '
+        'saved', (tester) async {
+      await _pump(tester, withSettings: true);
+
+      final tile = find.byKey(ValueKey(key));
+      bool shown() => tester.widget<SwitchListTile>(tile).value;
+      expect(shown(), first);
+      await tester.ensureVisible(tile);
+      await tester.tap(tile);
+      await tester.pumpAndSettle();
+      expect(shown(), !first);
+      expect(saved(await AppSettings.load()), !first);
+    });
+  }
 }

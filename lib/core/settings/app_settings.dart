@@ -1,7 +1,8 @@
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// Small key-value settings store for user preferences
-/// (theme mode, colours, background, sound and interface sounds on/off).
+/// (theme mode, colours, background, sound and interface sounds
+/// on/off, auto-move, recording matches).
 ///
 /// Backed by `shared_preferences`, which replaced Hive in this app.
 /// Game data itself lives in the Drift database, not here.
@@ -9,6 +10,8 @@ class AppSettings {
   static const String themeModeKey = 'theme_mode';
   static const String soundEnabledKey = 'sound_enabled';
   static const String uiSoundEnabledKey = 'ui_sound_enabled';
+  static const String autoMoveKey = 'auto_move';
+  static const String recordMatchesKey = 'record_matches';
   static const String themePresetKey = 'theme_preset';
   static const String themeBackgroundKey = 'theme_background';
   static const String lastBackupAtKey = 'last_backup_at';
@@ -53,6 +56,18 @@ class AppSettings {
 
   Future<void> setUiSoundEnabled(bool value) =>
       _prefs.setBool(uiSoundEnabledKey, value);
+
+  /// Whether the only possible move is played without a tap.
+  bool get autoMove => _prefs.getBool(autoMoveKey) ?? true;
+
+  Future<void> setAutoMove(bool value) => _prefs.setBool(autoMoveKey, value);
+
+  /// Whether new matches are recorded to be replayed. Off by default: the
+  /// database grows 5 to 8 times with them.
+  bool get recordMatches => _prefs.getBool(recordMatchesKey) ?? false;
+
+  Future<void> setRecordMatches(bool value) =>
+      _prefs.setBool(recordMatchesKey, value);
 
   /// When the user last made a backup (export shared), or null.
   DateTime? get lastBackupAt => _readDate(lastBackupAtKey);

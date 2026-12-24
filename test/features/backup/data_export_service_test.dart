@@ -180,10 +180,12 @@ void main() {
     expect(json['counts'], {
       'players': 3,
       'tournaments': 1,
+      'tournamentTeams': 0,
       'tournamentPlayers': 3,
       'matches': 2,
       'matchPlayers': 4,
       'matchPlayerStats': 0,
+      'matchActions': 0,
     });
     expect(players.map((p) => p['id']), ['p1', 'p2', 'p3']);
     expect(players.first['name'], 'أحمد');
@@ -223,6 +225,51 @@ void main() {
     ]) {
       expect(list(key).first.keys, hasLength(table.$columns.length));
     }
+  });
+
+  test('an export written in many parts holds every recorded action, in '
+      'order', () async {
+    final match = (await db.select(db.matches).get()).first;
+    const count = 5000;
+    await db.batch((batch) {
+      batch.insertAll(db.matchActions, [
+        for (var seq = count; seq >= 1; seq--)
+          MatchActionsCompanion.insert(
+            matchId: match.id,
+            seq: seq,
+            kind: 'حركة',
+            move: Value('[$seq,"🎲"]'),
+          ),
+      ]);
+      batch.insertAll(db.players, [
+        for (var i = 0; i < 2000; i++)
+          PlayersCompanion.insert(
+            id: 'extra-$i',
+            name: 'لاعب 🎲 $i',
+            normalizedName: 'لاعب $i',
+            createdAt: _now,
+            updatedAt: _now,
+          ),
+      ]);
+    });
+    final players = await db.select(db.players).get();
+
+    final json =
+        jsonDecode(await (await service.export()).jsonFile.readAsString())
+            as Map<String, dynamic>;
+
+    expect(json['counts']['matchActions'], count);
+    final item = (json['matchActions'] as List).single as Map;
+    expect(item['matchId'], match.id);
+    expect(item['actions'], [
+      for (var seq = 1; seq <= count; seq++)
+        [seq, 'حركة', null, null, '[$seq,"🎲"]', false, 0],
+    ]);
+    expect(json['counts']['players'], players.length);
+    expect(
+      {for (final row in json['players'] as List) row['id']: row['name']},
+      {for (final player in players) player.id: player.name},
+    );
   });
 
   test('the .db copy opens with the same data and no WAL', () async {

@@ -46,9 +46,12 @@ class TournamentManagementServiceImpl implements TournamentManagementService {
     return row.read(count) ?? 0;
   }
 
-  /// Deletes the given matches with their players and stats.
+  /// Deletes the given matches with their players, stats and actions.
   Future<void> _deleteMatches(List<String> matchIds) async {
     if (matchIds.isEmpty) return;
+    await (_db.delete(
+      _db.matchActions,
+    )..where((t) => t.matchId.isIn(matchIds))).go();
     await (_db.delete(
       _db.matchPlayerStats,
     )..where((t) => t.matchId.isIn(matchIds))).go();
@@ -159,21 +162,28 @@ class TournamentManagementServiceImpl implements TournamentManagementService {
       }
 
       final now = _now();
-      await (_db.update(_db.matches)..where(
-            (m) =>
-                m.tournamentId.equals(tournamentId) &
-                m.status.isIn([
-                  MatchStatus.pending.dbValue,
-                  MatchStatus.playing.dbValue,
-                ]),
-          ))
-          .write(
-            MatchesCompanion(
-              status: Value(MatchStatus.cancelled.dbValue),
-              gameStateJson: const Value(null),
-              updatedAt: Value(now),
-            ),
-          );
+      final open =
+          _db.matches.tournamentId.equals(tournamentId) &
+          _db.matches.status.isIn([
+            MatchStatus.pending.dbValue,
+            MatchStatus.playing.dbValue,
+          ]);
+      // Like CancelMatch: neither a board nor a recording stays.
+      final openIds = _db.selectOnly(_db.matches)
+        ..addColumns([_db.matches.id])
+        ..where(open);
+      await (_db.delete(
+        _db.matchActions,
+      )..where((a) => a.matchId.isInQuery(openIds))).go();
+      await (_db.update(_db.matches)..where((_) => open)).write(
+        MatchesCompanion(
+          status: Value(MatchStatus.cancelled.dbValue),
+          gameStateJson: const Value(null),
+          initialStateJson: const Value(null),
+          engineVersion: const Value(null),
+          updatedAt: Value(now),
+        ),
+      );
 
       final updated = tournament.copyWith(
         status: TournamentStatus.cancelled,
@@ -208,6 +218,9 @@ class TournamentManagementServiceImpl implements TournamentManagementService {
       await _deleteMatches(cancelled);
       await (_db.delete(
         _db.tournamentPlayers,
+      )..where((t) => t.tournamentId.equals(tournamentId))).go();
+      await (_db.delete(
+        _db.tournamentTeams,
       )..where((t) => t.tournamentId.equals(tournamentId))).go();
       await (_db.delete(
         _db.tournaments,
@@ -323,9 +336,20 @@ class TournamentManagementServiceImpl implements TournamentManagementService {
       )..where((t) => t.playerId.equals(playerId))).go();
       if (matchIds.isNotEmpty) {
         // No saved board that still names them (cancelling clears it
-        // already; this covers older data).
-        await (_db.update(_db.matches)..where((m) => m.id.isIn(matchIds)))
-            .write(const MatchesCompanion(gameStateJson: Value(null)));
+        // already; this covers older data), and no recording that starts
+        // from such a board.
+        await (_db.update(
+          _db.matches,
+        )..where((m) => m.id.isIn(matchIds))).write(
+          const MatchesCompanion(
+            gameStateJson: Value(null),
+            initialStateJson: Value(null),
+            engineVersion: Value(null),
+          ),
+        );
+        await (_db.delete(
+          _db.matchActions,
+        )..where((t) => t.matchId.isIn(matchIds))).go();
       }
       await _dropEmptyCancelledMatches();
       await (_db.delete(

@@ -119,6 +119,14 @@ void main() {
   late BackupRestoreService service;
   late DataExport export;
 
+  BackupRestoreService serviceFor(AppDatabase db) => BackupRestoreService(
+    database: db,
+    waitForPendingSaves: () async {},
+    stagingDirectory: () async => Directory('${dir.path}/staging'),
+    safetyDirectory: () async => Directory('${dir.path}/safety'),
+    now: () => _now,
+  );
+
   setUp(() async {
     dir = await Directory.systemTemp.createTemp('ludorank_restore_');
 
@@ -144,13 +152,7 @@ void main() {
     );
     await _addPlayer(live, 'other', 'Mona');
 
-    service = BackupRestoreService(
-      database: live,
-      waitForPendingSaves: () async {},
-      stagingDirectory: () async => Directory('${dir.path}/staging'),
-      safetyDirectory: () async => Directory('${dir.path}/safety'),
-      now: () => _now,
-    );
+    service = serviceFor(live);
   });
 
   tearDown(() async {
@@ -279,6 +281,226 @@ void main() {
     final rows = await live.select(live.matchPlayers).get();
     expect(rows, isNotEmpty);
     expect(rows.every((r) => !r.withdrawn), isTrue);
+  });
+
+  group('schema 14 data', () {
+    const newTables = ['tournament_teams', 'match_actions'];
+
+    Future<Map<String, Object?>> dumpAll(AppDatabase db) async => {
+      ...await _dump(db),
+      for (final table in newTables)
+        table: [
+          for (final row
+              in await db
+                  .customSelect('SELECT * FROM $table ORDER BY 1, 2')
+                  .get())
+            row.data,
+        ],
+    };
+
+    Future<DataExport> exportWithNewData() async {
+      await source.batch((batch) {
+        batch.insertAll(source.tournamentTeams, [
+          for (final id in ['a', 'b'])
+            TournamentTeamsCompanion.insert(
+              id: 'team-$id',
+              tournamentId: 't1',
+              name: 'فريق $id',
+              createdAt: _now,
+            ),
+        ]);
+        batch.insertAll(source.matchActions, [
+          for (final match in ['m2', 'm1']) ...[
+            MatchActionsCompanion.insert(
+              matchId: match,
+              seq: 1,
+              kind: 'roll',
+              seat: const Value(2),
+              dice: const Value(6),
+              playSeconds: const Value(4),
+            ),
+            MatchActionsCompanion.insert(
+              matchId: match,
+              seq: 2,
+              kind: 'move',
+              seat: const Value(2),
+              move: const Value('[1,1]'),
+              automatic: const Value(true),
+            ),
+            MatchActionsCompanion.insert(
+              matchId: match,
+              seq: 3,
+              kind: 'withdraw',
+              seat: const Value(1),
+              playSeconds: const Value(9),
+            ),
+            MatchActionsCompanion.insert(
+              matchId: match,
+              seq: 4,
+              kind: 'limit_end',
+            ),
+          ],
+        ]);
+      });
+      await source.customStatement(
+        "UPDATE tournaments SET team_mode = 1, rules_json = '{\"a\":1}'",
+      );
+      await source.customStatement(
+        "UPDATE tournament_players SET team_id = 'team-a'",
+      );
+      await source.customStatement(
+        "UPDATE match_players SET team_id = 'team-b'",
+      );
+      await source.customStatement(
+        "UPDATE matches SET initial_state_json = '{}', engine_version = 1",
+      );
+      return DataExportService(
+        database: source,
+        waitForPendingSaves: () async {},
+        outputDirectory: () async => Directory('${dir.path}/out14'),
+        now: () => _now,
+      ).export();
+    }
+
+    for (final kind in ['.db', 'JSON']) {
+      test('survives a $kind backup and its restore', () async {
+        final files = await exportWithNewData();
+        final file = kind == 'JSON' ? files.jsonFile : files.databaseFile;
+
+        // Twice: the second restore replaces rows of the new tables too.
+        await service.apply(await service.inspect(file));
+        await service.apply(await service.inspect(file));
+
+        final expected = await dumpAll(source);
+        for (final table in newTables) {
+          expect(expected[table], isNotEmpty, reason: table);
+        }
+        expect(await dumpAll(live), expected);
+      });
+    }
+
+    test('a damaged number in a recording stops neither the matches nor '
+        'the JSON backup; one in a match is still an error', () async {
+      await exportWithNewData();
+      for (final sql in [
+        "UPDATE matches SET engine_version = 'bad' WHERE id = 'm1'",
+        "UPDATE matches SET engine_version = x'00' WHERE id = 'm2'",
+        for (final column in ['seq', 'seat', 'dice', 'play_seconds'])
+          "UPDATE match_actions SET $column = 'bad' "
+              "WHERE match_id = 'm1' AND seq = 1",
+      ]) {
+        await source.customStatement(sql);
+      }
+
+      final matches = await source.matchDao.getAllMatches();
+      expect(matches.map((m) => m.engineVersion), [-1, -1]);
+      final files = await DataExportService(
+        database: source,
+        waitForPendingSaves: () async {},
+        outputDirectory: () async => Directory('${dir.path}/damaged'),
+        now: () => _now,
+      ).export();
+      await service.apply(await service.inspect(files.jsonFile));
+      Future<Object> dump(AppDatabase db) async => [
+        for (final rows in (await _dump(db)).values)
+          for (final row in rows) {...row}..remove('engine_version'),
+      ];
+      expect(await dump(live), await dump(source));
+
+      await source.customStatement(
+        "UPDATE matches SET players_count = 'bad' WHERE id = 'm1'",
+      );
+      await expectLater(source.matchDao.getAllMatches(), throwsFormatException);
+    });
+
+    test('an export from schema 13 restores without teams, rules or '
+        'recordings', () async {
+      final data =
+          jsonDecode(await export.jsonFile.readAsString())
+              as Map<String, dynamic>;
+      data['schemaVersion'] = 13;
+      data.remove('tournamentTeams');
+      data.remove('matchActions');
+      (data['counts'] as Map)
+        ..remove('tournamentTeams')
+        ..remove('matchActions');
+      for (final (list, fields) in [
+        ('tournaments', ['teamMode', 'rulesJson']),
+        ('tournamentPlayers', ['teamId']),
+        ('matches', ['initialStateJson', 'engineVersion']),
+        ('matchPlayers', ['teamId']),
+      ]) {
+        for (final row in data[list] as List) {
+          for (final field in fields) {
+            expect((row as Map).containsKey(field), isTrue, reason: field);
+            row.remove(field);
+          }
+        }
+      }
+      final old = File('${dir.path}/old13.json')
+        ..writeAsStringSync(jsonEncode(data));
+
+      final preview = await service.inspect(old);
+      expect(preview.sourceSchemaVersion, 13);
+      await service.apply(preview);
+
+      expect(await dumpAll(live), await dumpAll(source));
+    });
+
+    test('an export that lost an action or a team is refused', () async {
+      final files = await exportWithNewData();
+      for (final change in <void Function(Map<String, dynamic>)>[
+        (data) =>
+            (((data['matchActions'] as List).first as Map)['actions'] as List)
+                .removeLast(),
+        (data) => data.remove('matchActions'),
+        (data) => data.remove('tournamentTeams'),
+      ]) {
+        final data =
+            jsonDecode(await files.jsonFile.readAsString())
+                as Map<String, dynamic>;
+        change(data);
+        final file = File('${dir.path}/incomplete.json')
+          ..writeAsStringSync(jsonEncode(data));
+        await expectLater(
+          service.inspect(file),
+          throwsA(
+            isA<RestoreFailure>().having(
+              (e) => e.reason,
+              'reason',
+              RestoreFailureReason.damaged,
+            ),
+          ),
+        );
+      }
+    });
+
+    test('an action of another shape is refused as damaged', () async {
+      final files = await exportWithNewData();
+      for (final broken in [
+        [1, 'roll'],
+        ['1', 'roll', 1, 6, null, false, 0],
+        'roll',
+      ]) {
+        final data =
+            jsonDecode(await files.jsonFile.readAsString())
+                as Map<String, dynamic>;
+        (((data['matchActions'] as List).first as Map)['actions'] as List)[0] =
+            broken;
+        final file = File('${dir.path}/broken.json')
+          ..writeAsStringSync(jsonEncode(data));
+        await expectLater(
+          service.inspect(file),
+          throwsA(
+            isA<RestoreFailure>().having(
+              (f) => f.reason,
+              'reason',
+              RestoreFailureReason.damaged,
+            ),
+          ),
+        );
+      }
+    });
   });
 
   test('tournament notes and archived players survive a JSON export and '
@@ -448,6 +670,114 @@ void main() {
     // The app can still use its database (the backup was detached).
     await _addPlayer(live, 'new', 'Sara');
     expect(await live.select(live.players).get(), hasLength(2));
+  });
+
+  test('restores that fail keep every older safety copy, and the data after '
+      'the database is opened again', () async {
+    // Three undo copies, each with other data.
+    for (final name in ['one', 'two', 'three']) {
+      await _addPlayer(live, name, name);
+      await service.apply(await service.inspect(export.databaseFile));
+    }
+    Future<List<String>> copies() async => [
+      for (final file in await service.safetyBackups()) file.path,
+    ];
+    final kept = await copies();
+    expect(kept, hasLength(BackupRestoreService.keepSafetyBackups));
+    final before = await _dump(live);
+
+    // The last table refuses its rows, after the others were replaced.
+    await live.customStatement(
+      'CREATE TRIGGER fail BEFORE INSERT ON match_player_stats '
+      "BEGIN SELECT RAISE(ABORT, 'fail'); END",
+    );
+    await source.customStatement(
+      "INSERT INTO match_player_stats (match_id, player_id) VALUES ('m1', 'p1')",
+    );
+    final withStats = File('${dir.path}/with-stats.db');
+    await source.customStatement('VACUUM INTO ?', [withStats.path]);
+    final preview = await service.inspect(withStats);
+    for (var i = 0; i < 3; i++) {
+      await expectLater(service.apply(preview), throwsA(isA<RestoreFailure>()));
+    }
+    expect(await copies(), kept);
+
+    await live.customStatement('DROP TRIGGER fail');
+    await live.close();
+    live = AppDatabase.forTesting(
+      NativeDatabase(
+        File('${dir.path}/live.db'),
+        setup: AppDatabase.setUpConnection,
+      ),
+    );
+    expect(await _dump(live), before);
+    expect(await live.customSelect('PRAGMA foreign_key_check').get(), isEmpty);
+
+    // The same restore works once the cause is gone.
+    final retry = serviceFor(live);
+    await retry.apply(await retry.inspect(withStats));
+    expect(await _dump(live), await _dump(source));
+  });
+
+  test('a restore that worked says so even when the old copies cannot be '
+      'listed', () async {
+    // The folder can be read until the data is replaced.
+    var reads = 0;
+    final broken = BackupRestoreService(
+      database: live,
+      waitForPendingSaves: () async {},
+      stagingDirectory: () async => Directory('${dir.path}/staging'),
+      safetyDirectory: () async {
+        final replaced = (await live.select(live.players).get()).length == 2;
+        if (replaced) {
+          reads++;
+          throw const FileSystemException('unreadable');
+        }
+        return Directory('${dir.path}/safety');
+      },
+      now: () => _now,
+    );
+    final preview = await broken.inspect(export.databaseFile);
+    final safety = await broken.apply(preview);
+    expect(reads, 1);
+    expect(await safety.exists(), isTrue);
+    expect(await _dump(live), await _dump(source));
+    expect(await preview.stagingFile.exists(), isFalse);
+  });
+
+  test('a JSON export with a list missing or cut short is refused', () async {
+    final before = await _dump(live);
+    final text = await export.jsonFile.readAsString();
+    for (final key in ['tournamentPlayers', 'matches', 'matchPlayers']) {
+      for (final (how, change) in <(String, void Function(Map))>[
+        ('missing', (data) => data.remove(key)),
+        ('null', (data) => data[key] = null),
+        ('cut short', (data) => (data[key] as List).removeLast()),
+        (
+          'missing, no counts',
+          (data) => data
+            ..remove(key)
+            ..remove('counts'),
+        ),
+      ]) {
+        final data = jsonDecode(text) as Map<String, dynamic>;
+        change(data);
+        final file = File('${dir.path}/incomplete.json')
+          ..writeAsStringSync(jsonEncode(data));
+        await expectLater(
+          service.inspect(file),
+          throwsA(
+            isA<RestoreFailure>().having(
+              (e) => e.reason,
+              'reason',
+              RestoreFailureReason.damaged,
+            ),
+          ),
+          reason: '$key $how',
+        );
+      }
+    }
+    expect(await _dump(live), before);
   });
 
   test('only the newest safety copies are kept', () async {
@@ -642,9 +972,9 @@ void main() {
       isA<RestoreFailure>().having((e) => e.reason, 'reason', reason),
     );
 
-    test('the real limits: 50 MB for a picked file, 1 GiB for the app\'s '
+    test('the real limits: 256 MB for a picked file, 1 GiB for the app\'s '
         'own copies', () {
-      expect(BackupRestoreService.maxFileBytes, 50 * 1024 * 1024);
+      expect(BackupRestoreService.maxFileBytes, 256 * 1024 * 1024);
       expect(BackupRestoreService.maxAppCopyBytes, 1024 * 1024 * 1024);
     });
 
@@ -753,6 +1083,108 @@ void main() {
         failsWith(RestoreFailureReason.currentTooLarge),
       );
       expect(await service.weeklyBackups(), isEmpty);
+    });
+  });
+
+  test('a .db with text that cannot be read is refused, and nothing '
+      'changes', () async {
+    final before = await _dump(live);
+    for (final (table, column) in [
+      ('tournaments', 'name'),
+      ('matches', 'game_state_json'),
+    ]) {
+      final file = await export.databaseFile.copy('${dir.path}/$table.db');
+      final raw = sqlite.sqlite3.open(file.path);
+      raw.execute(
+        "UPDATE $table SET $column = CAST(x'41ff42' AS TEXT) "
+        "WHERE id = (SELECT min(id) FROM $table)",
+      );
+      // SQLite itself sees nothing wrong with it.
+      expect(raw.select('PRAGMA integrity_check').single.values, ['ok']);
+      raw.close();
+
+      await expectLater(
+        service.inspect(file),
+        throwsA(
+          isA<RestoreFailure>().having(
+            (e) => e.reason,
+            'reason',
+            RestoreFailureReason.damaged,
+          ),
+        ),
+        reason: '$table.$column',
+      );
+      expect(await _dump(live), before);
+    }
+  });
+
+  group('which files of a new export can be restored', () {
+    void grow(File file, int length) => file.openSync(mode: FileMode.append)
+      ..truncateSync(length)
+      ..closeSync();
+
+    test('both, and nothing is left behind or changed', () async {
+      final before = await _dump(live);
+      expect(await service.restorableFiles(export), (
+        database: true,
+        json: true,
+      ));
+      expect(await _dump(live), before);
+      final staging = Directory('${dir.path}/staging');
+      expect(staging.listSync(recursive: true).whereType<File>(), isEmpty);
+    });
+
+    test('while a restore waits for an answer: it still restores what it '
+        'showed', () async {
+      final expected = await _dump(source);
+      final preview = await service.inspect(export.databaseFile);
+      final newer = await DataExportService(
+        database: live,
+        waitForPendingSaves: () async {},
+        outputDirectory: () async => Directory('${dir.path}/live-export'),
+        now: () => _now,
+      ).export();
+      await service.restorableFiles(newer);
+      await service.apply(preview);
+      expect(await _dump(live), expected);
+    });
+
+    test('only the .db when the JSON is too big', () async {
+      grow(export.jsonFile, JsonImportLimits.maxBytes + 1);
+      expect(await service.restorableFiles(export), (
+        database: true,
+        json: false,
+      ));
+    });
+
+    test('only the JSON when the .db is too big or damaged', () async {
+      final smallLimit = BackupRestoreService(
+        database: live,
+        waitForPendingSaves: () async {},
+        stagingDirectory: () async => Directory('${dir.path}/staging'),
+        safetyDirectory: () async => Directory('${dir.path}/safety'),
+        maxPickedBytes: await export.jsonFile.length(),
+      );
+      expect(await smallLimit.restorableFiles(export), (
+        database: false,
+        json: true,
+      ));
+      final raw = sqlite.sqlite3.open(export.databaseFile.path);
+      raw.execute("UPDATE matches SET engine_version = 'bad'");
+      raw.close();
+      expect(await service.restorableFiles(export), (
+        database: false,
+        json: true,
+      ));
+    });
+
+    test('neither when both are damaged', () async {
+      await export.databaseFile.writeAsString('x');
+      await export.jsonFile.writeAsString('{"format":');
+      expect(await service.restorableFiles(export), (
+        database: false,
+        json: false,
+      ));
     });
   });
 
@@ -1162,8 +1594,8 @@ void main() {
       }
     });
 
-    test('a .db over 50 MB is refused before it is opened', () {
-      expect(BackupRestoreService.maxFileBytes, 50 * 1024 * 1024);
+    test('a .db over 256 MB is refused before it is opened', () {
+      expect(BackupRestoreService.maxFileBytes, 256 * 1024 * 1024);
       final big = File('${dir.path}/huge.db')
         ..writeAsBytesSync(utf8.encode('SQLite format 3\x00'));
       final handle = big.openSync(mode: FileMode.append);
@@ -1220,6 +1652,10 @@ void main() {
             },
       ];
       data['matchPlayerStats'] = <Object?>[];
+      final counts = data['counts'] as Map<String, dynamic>;
+      for (final key in counts.keys) {
+        counts[key] = (data[key] as List).length;
+      }
       final file = File('${dir.path}/large.json')
         ..writeAsStringSync(jsonEncode(data));
 
