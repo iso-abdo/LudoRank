@@ -38,7 +38,7 @@ dependencies:
   get_it: ^9.0.5
 
   drift: ^2.36.0
-  path_provider: ^2.1.5
+  path_provider: ^2.1.7
   path: ^1.9.1
 
   shared_preferences: ^2.5.3
